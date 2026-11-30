@@ -806,6 +806,7 @@ class AltronBot:
             self._baby_watch_task = asyncio.create_task(self._watch_baby())
             self._grid_watch_task = asyncio.create_task(self._watch_grid())
             self._brief_task = asyncio.create_task(self._run_daily_briefs())
+            self._dtek_poke_task = asyncio.create_task(self._run_dtek_morning_poke())
             self._selfcheck_task = asyncio.create_task(self._run_self_check())
             self._reminders_task = asyncio.create_task(self._run_recurring_reminders())
             self._stock_task = asyncio.create_task(self._run_stock_watcher())
@@ -2331,6 +2332,46 @@ class AltronBot:
             return (False, str(e)[:150])
 
     # ─── Daily briefs (утро / вечер) ─────────────────────────────
+
+    async def _run_dtek_morning_poke(self) -> None:
+        """Каждое утро 07:00 Kyiv — если график на сегодня не сохранён
+        (или сохранён вчера или раньше), пушим юзеру напоминание кинуть
+        скрин с сайта ДТЭК. Если график есть и обновлён сегодня — молчим."""
+        from datetime import timedelta
+        from src.utils.time import now_kyiv
+        while True:
+            try:
+                now = now_kyiv()
+                target = now.replace(hour=7, minute=0, second=0, microsecond=0)
+                if now >= target:
+                    target = target + timedelta(days=1)
+                wait_sec = max(1, (target - now_kyiv()).total_seconds())
+                log.info("altron_next_dtek_poke", wait_sec=int(wait_sec))
+                await asyncio.sleep(wait_sec)
+                # Проверяем — есть ли график на сегодня?
+                try:
+                    from src.integrations.dtek_schedule import get_schedule_for_date
+                    from src.config import get_settings
+                    line = int(getattr(get_settings(), "dtek_line", 2) or 2)
+                    today = now_kyiv().date().isoformat()
+                    sched = await get_schedule_for_date(self._memory, today, line)
+                    if sched:
+                        log.info("altron_dtek_poke_skipped_have_schedule", date=today)
+                        continue
+                except Exception:
+                    log.exception("altron_dtek_poke_check_failed")
+                # Нет графика — пушим напоминание
+                await self._send(
+                    "⚡ <b>График ДТЭК на сегодня нет.</b>\n"
+                    "Кинь мне скрин с dtek-oem.com.ua (подпись «графік ДТЕК») — "
+                    "один тап, и весь день буду знать когда свет выключат.",
+                    silent=False,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("altron_dtek_poke_loop_err")
+                await asyncio.sleep(300)
 
     async def _run_daily_briefs(self) -> None:
         """Ждём до ближайшего 8:00 или 22:00 Kyiv, шлём брифинг, спим до
