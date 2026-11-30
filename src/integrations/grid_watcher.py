@@ -311,10 +311,44 @@ class GridWatcher:
                         log.exception("grid_watcher_battery_alert_failed", threshold=threshold)
                 log.info("grid_watcher_battery_alert", threshold=threshold, pct=pct)
 
+    async def _dtek_context(self, kind: str) -> str:
+        """Вернуть строку-постскриптум к уведомлению о свете на основе
+        расписания ДТЭК. kind: 'off' (свет выключили) / 'on' (вернули).
+        Пусто если данных нет."""
+        try:
+            from src.config import get_settings
+            from src.integrations.dtek_schedule import (
+                get_current_slot_status, get_next_on_time, get_next_off_window,
+            )
+            from src.utils.time import now_kyiv
+            line = int(getattr(get_settings(), "dtek_line", 2) or 2)
+            now = now_kyiv()
+            if kind == "off":
+                cur = await get_current_slot_status(self._memory, now, line)
+                if not cur.get("has_schedule"):
+                    return "\n\n📊 Графика ДТЭК на сегодня нет — пришли скрин «графік ДТЕК» в чат."
+                if cur.get("planned_off"):
+                    back = await get_next_on_time(self._memory, now, line)
+                    if back:
+                        return f"\n\n⏳ По графику — свет вернут в <b>{back}</b>."
+                    return "\n\n⏳ По графику сейчас отключение."
+                return (
+                    "\n\n💥 <b>В графике этого отключения НЕТ</b> — похоже на аварийное. "
+                    "Причину уточню как только появится в канале ДТЭК."
+                )
+            if kind == "on":
+                window = await get_next_off_window(self._memory, now, line)
+                if window:
+                    return f"\n\n📊 Следующее отключение по графику: <b>{window['start']} → {window['end']}</b>."
+                return "\n\n📊 До конца суток новых отключений по графику нет."
+        except Exception:
+            log.exception("grid_watcher_dtek_ctx_failed")
+        return ""
+
     async def _open(self) -> None:
         from sqlalchemy import insert
         from src.db.models import PowerOutage
-        from src.utils.time import iso_now
+        from src.utils.time import iso_now, now_kyiv
         async with self._memory._engine.begin() as conn:
             await conn.execute(insert(PowerOutage).values(
                 started_at=iso_now(),
@@ -322,11 +356,13 @@ class GridWatcher:
             ))
         self._outage_active = True
         self._battery_alerts_fired.clear()
+        hm = now_kyiv().strftime("%H:%M")
+        ctx = await self._dtek_context("off")
         if self._bots and self._chat_id:
             try:
                 await self._bots.send_message(
                     agent_id="devops", chat_id=self._chat_id,
-                    text="⚡ <b>Света нет</b>\nИнвертор сообщил об отключении сети. Автоматизации сработают.",
+                    text=f"⚡ <b>Света нет</b> ({hm})\nИнвертор сообщил об отключении сети.{ctx}",
                 )
             except Exception:
                 log.exception("grid_watcher_open_push_failed")
@@ -348,6 +384,7 @@ class GridWatcher:
                 select(PowerOutage).where(PowerOutage.ended_at.is_(None))
                 .order_by(PowerOutage.id.desc()).limit(1)
             )).first()
+            duration_min = 0
             if last:
                 try:
                     started = datetime.fromisoformat(last.started_at)
@@ -361,11 +398,14 @@ class GridWatcher:
                 )
         self._outage_active = False
         self._battery_alerts_fired.clear()
+        hm = now_kyiv().strftime("%H:%M")
+        ctx = await self._dtek_context("on")
+        dur_txt = f" (пауза {duration_min} мин)" if duration_min else ""
         if self._bots and self._chat_id:
             try:
                 await self._bots.send_message(
                     agent_id="devops", chat_id=self._chat_id,
-                    text=f"✅ <b>Свет дали</b>\nСеть восстановлена. Автоматизации продолжения сработают.",
+                    text=f"✅ <b>Свет дали</b> ({hm}){dur_txt}\nСеть восстановлена.{ctx}",
                 )
             except Exception:
                 log.exception("grid_watcher_close_push_failed")
