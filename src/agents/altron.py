@@ -3077,14 +3077,25 @@ class AltronAgent:
 
     async def _tool_dtek_today(self) -> dict:
         try:
-            from src.integrations.dtek_schedule import get_today_summary
+            from src.integrations.dtek_schedule import get_today_summary, get_schedule_for_date
+            from src.db.models import OutageSchedule
             now = now_kyiv()
-            summary = await get_today_summary(self._memory, now, self._dtek_line())
+            line = self._dtek_line()
+            summary = await get_today_summary(self._memory, now, line)
             if not summary["has_schedule"]:
+                # Нет на СЕГОДНЯ — проверим, есть ли вчерашний. Если да, предложим его.
+                from datetime import timedelta
+                y_date = (now - timedelta(days=1)).date().isoformat()
+                y_sched = await get_schedule_for_date(self._memory, y_date, line)
                 return {
                     "has_schedule": False,
-                    "note": "Графика на сегодня нет. Попроси пользователя прислать "
-                            "скрин с сайта ДТЕК с подписью «графік ДТЕК».",
+                    "yesterday_available": bool(y_sched),
+                    "note": (
+                        "Графика на сегодня нет. "
+                        + ("Есть вчерашний — возможно всё ещё актуален. " if y_sched else "")
+                        + "Попроси пользователя прислать скрин с сайта ДТЕК "
+                        "с подписью «графік ДТЕК»."
+                    ),
                 }
             return {
                 "has_schedule": True,
