@@ -2471,6 +2471,25 @@ class AltronBot:
             grid = "сеть есть" if on_grid else "на батарее"
             lines.append(f"🔋 <b>Инвертор:</b> {soc}% · {grid}")
 
+        # Свет: план ДТЭК на сегодня
+        try:
+            dtek = await self._agent._tool_dtek_today()
+            if dtek.get("has_schedule"):
+                windows = dtek.get("off_windows") or []
+                if windows:
+                    windows_txt = ", ".join(
+                        f"{w['start']}→{w['end']}" for w in windows[:4]
+                    )
+                    lines.append(f"⚡ <b>Свет:</b> отключения {windows_txt}")
+                else:
+                    lines.append("⚡ <b>Свет:</b> по графику без отключений")
+            else:
+                lines.append(
+                    "⚡ <b>Свет:</b> графика нет — кинь скрин с «графік ДТЕК»"
+                )
+        except Exception:
+            log.exception("altron_brief_dtek_failed")
+
         sh_items = (shopping or {}).get("items") or []
         if sh_items:
             names = [s.get("item", "?") for s in sh_items[:5]]
