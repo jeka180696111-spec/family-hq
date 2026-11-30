@@ -757,6 +757,32 @@ class AltronAgent:
                 },
             },
             {
+                "name": "get_outage_schedule_today",
+                "description": (
+                    "Что с ДТЭК на сегодня: когда по графику выключат / включат свет. "
+                    "Используй на вопросы: «что по свету?», «когда отключат сегодня?», "
+                    "«есть график?», «есть ли свет сейчас?», «света не будет во сколько?»."
+                ),
+                "input_schema": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "get_next_outage",
+                "description": (
+                    "Когда ближайшее отключение по графику ДТЭК. "
+                    "Триггеры: «когда вырубят?», «во сколько следующее отключение?», «через сколько свет выключат?»."
+                ),
+                "input_schema": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "get_power_status_now",
+                "description": (
+                    "Текущий статус света: по графику должен быть/нет, реальное состояние "
+                    "сети по инвертору (grid_active), причина если свет пропал не по графику. "
+                    "Триггеры: «есть свет?», «что со светом?», «почему свет выключили?»."
+                ),
+                "input_schema": {"type": "object", "properties": {}},
+            },
+            {
                 "name": "record_baby_event",
                 "description": (
                     "Записать событие Матвея (в дневник Google Sheets + BabyState для UI). "
@@ -2325,6 +2351,12 @@ class AltronAgent:
                     device=args.get("device") or "кондер",
                     speed=args.get("speed") or "",
                 )
+            if name == "get_outage_schedule_today":
+                return await self._tool_dtek_today()
+            if name == "get_next_outage":
+                return await self._tool_dtek_next_off()
+            if name == "get_power_status_now":
+                return await self._tool_dtek_status_now()
             if name == "record_baby_event":
                 return await self._tool_record_baby_event(
                     kind=args.get("kind") or "note",
@@ -3037,6 +3069,107 @@ class AltronAgent:
         except Exception as e:
             log.exception("altron_set_ac_fan_failed", device=device, speed=speed)
             return {"error": str(e)[:200]}
+
+    # ─── DTEK (график отключений Одеські електромережі) ──────────
+
+    def _dtek_line(self) -> int:
+        return int(getattr(self._settings, "dtek_line", 2) or 2)
+
+    async def _tool_dtek_today(self) -> dict:
+        try:
+            from src.integrations.dtek_schedule import get_today_summary
+            now = now_kyiv()
+            summary = await get_today_summary(self._memory, now, self._dtek_line())
+            if not summary["has_schedule"]:
+                return {
+                    "has_schedule": False,
+                    "note": "Графика на сегодня нет. Попроси пользователя прислать "
+                            "скрин с сайта ДТЕК с подписью «графік ДТЕК».",
+                }
+            return {
+                "has_schedule": True,
+                "date": summary["date"],
+                "line": summary["line"],
+                "off_windows": summary["windows"],
+                "total_off_hours": sum(1 for _ in summary["windows"]),
+            }
+        except Exception as e:
+            log.exception("altron_dtek_today_failed")
+            return {"error": str(e)[:200]}
+
+    async def _tool_dtek_next_off(self) -> dict:
+        try:
+            from src.integrations.dtek_schedule import (
+                get_current_slot_status, get_next_off_window, get_next_on_time,
+            )
+            now = now_kyiv()
+            line = self._dtek_line()
+            cur = await get_current_slot_status(self._memory, now, line)
+            if cur["planned_off"]:
+                when_on = await get_next_on_time(self._memory, now, line)
+                return {
+                    "currently_off_by_schedule": True,
+                    "returns_at": when_on,
+                }
+            window = await get_next_off_window(self._memory, now, line)
+            if not window:
+                return {
+                    "currently_off_by_schedule": False,
+                    "next_off": None,
+                    "note": "В графике на ближайшие сутки отключений не найдено.",
+                }
+            return {
+                "currently_off_by_schedule": False,
+                "next_off": window,
+            }
+        except Exception as e:
+            log.exception("altron_dtek_next_off_failed")
+            return {"error": str(e)[:200]}
+
+    async def _tool_dtek_status_now(self) -> dict:
+        """Комбо: план (ДТЭК график) + факт (инвертор)."""
+        from src.integrations.dtek_schedule import (
+            get_current_slot_status, get_next_on_time,
+        )
+        now = now_kyiv()
+        line = self._dtek_line()
+        out: dict[str, Any] = {"line": line, "time": now.strftime("%H:%M")}
+
+        # План
+        try:
+            cur = await get_current_slot_status(self._memory, now, line)
+            out["schedule"] = cur
+            if cur["planned_off"]:
+                out["schedule"]["returns_at"] = await get_next_on_time(
+                    self._memory, now, line,
+                )
+        except Exception:
+            log.exception("altron_dtek_schedule_lookup_failed")
+            out["schedule"] = {"has_schedule": False}
+
+        # Факт — читаем инвертор (у нас уже есть tool)
+        try:
+            inv = await self._tool_inverter()
+            out["real"] = {
+                "grid_active": inv.get("grid_active"),
+                "soc_pct": inv.get("soc_pct"),
+                "load_w": inv.get("load_w"),
+            }
+        except Exception:
+            out["real"] = {"grid_active": None}
+
+        # Диагноз
+        grid_active = out["real"].get("grid_active")
+        planned_off = out.get("schedule", {}).get("planned_off")
+        if grid_active is True:
+            out["diagnosis"] = "✅ Свет есть"
+        elif grid_active is False and planned_off:
+            out["diagnosis"] = "⏳ Нет света — ПО ГРАФИКУ"
+        elif grid_active is False and planned_off is False:
+            out["diagnosis"] = "💥 Нет света — ВНЕПЛАНОВО (аварийное)"
+        else:
+            out["diagnosis"] = "⚪ Статус неизвестен"
+        return out
 
     async def _tool_record_baby_event(
         self, kind: str, event: str, amount: Any = None,

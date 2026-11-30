@@ -52,6 +52,12 @@ class Settings(BaseSettings):
     # по имени поля (case_sensitive=False в model_config).
     altron_anthropic_api_key: str = Field(default="")
     altron_anthropic_api_key_backup: str = Field(default="")
+
+    # DTEK (Одеські електромережі) — расписание отключений.
+    # Линия подключения квартиры (1 или 2) по адресу Незалежності 12/2.
+    # Для парсинга графика с сайта: пользователь шлёт скрин → vision → БД.
+    dtek_line: int = Field(default=2)
+    dtek_address: str = Field(default="Незалежності 12/2, Одеса")
     model_main: str = Field(default="claude-sonnet-4-5-20250929")
     model_cheap: str = Field(default="claude-haiku-4-5-20251001")
 
