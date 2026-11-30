@@ -1483,6 +1483,15 @@ async def run(dry_run: bool = False) -> None:
             log.info("grid_watcher_skipped_no_inverter_env")
     except Exception:
         log.exception("grid_watcher_setup_failed")
+    try:
+        # _news_gemini создаётся ниже (блок Altron), поэтому scraper'у
+        # пока не передаём vision-клиент — он использует только HTTP
+        # fetch + heuristics. Если позже понадобится vision — отложим
+        # регистрацию до момента когда _news_gemini существует.
+        from src.integrations.dtek_scraper import register_dtek_scraper_job
+        register_dtek_scraper_job(scheduler, memory, settings, None)
+    except Exception:
+        log.exception("dtek_scraper_setup_failed")
     register_backup_job(scheduler, memory, settings.db_path, settings.drive_backup_folder_id, sa_info or {})
     register_healthcheck_jobs(scheduler, claude, memory, bot_manager, chat_id)
     register_reminder_jobs(scheduler, agents["calendar"], bot_manager, chat_id, memory)
