@@ -290,6 +290,25 @@ class PowerOutage(Base):
     notes: Mapped[str | None] = mapped_column(String, nullable=True)
 
 
+class OutageSchedule(Base):
+    """График отключений ДТЭК по часам.
+    Один row = один час одного дня одной линии дома.
+    status: 'on' (свет есть весь час) /
+            'off' (нет весь час) /
+            'off_second_half' (вырубят во второй половине часа) /
+            'on_second_half' (включат во второй половине часа).
+    source: 'vision' (распарсено с фото) / 'channel' (ДТЭК TG) / 'manual'.
+    """
+    __tablename__ = "outage_schedule"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    date: Mapped[str] = mapped_column(String, nullable=False, index=True)   # YYYY-MM-DD (Kyiv)
+    line: Mapped[int] = mapped_column(Integer, nullable=False, default=1)   # 1 или 2
+    hour: Mapped[int] = mapped_column(Integer, nullable=False)              # 0-23
+    status: Mapped[str] = mapped_column(String, nullable=False)             # on/off/off_second_half/on_second_half
+    source: Mapped[str] = mapped_column(String, nullable=False, default="vision")
+    updated_at: Mapped[str] = mapped_column(String, nullable=False)
+
+
 class ParentSleep(Base):
     __tablename__ = "parent_sleep"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)

@@ -500,6 +500,63 @@ class AltronBot:
                     is_receipt = any(
                         k in cap_l for k in ("чек", "квитанц", "receipt", "покупк")
                     )
+                    is_dtek = any(
+                        k in cap_l for k in (
+                            "дтек", "дтэк", "dtek", "графік", "график", "світл",
+                            "відключ", "отключ",
+                        )
+                    )
+                    if is_dtek:
+                        # Распарсим скрин с графиком и сохраним в БД.
+                        from src.config import get_settings
+                        from src.integrations.dtek_schedule import (
+                            parse_schedule_screenshot, store_schedule,
+                        )
+                        settings_ = get_settings()
+                        parsed = await parse_schedule_screenshot(
+                            image_path=path,
+                            gemini_client=gemini,
+                            default_line=getattr(settings_, "dtek_line", 2),
+                        )
+                        if not parsed:
+                            await msg.reply_text(
+                                "📊 Не удалось распознать график ДТЭК. "
+                                "Попробуй переслать скрин чётче (с датой и номером линии)."
+                            )
+                            return
+                        await store_schedule(
+                            memory=memory,
+                            date_str=parsed["date"],
+                            line=parsed["line"],
+                            schedule=parsed["schedule"],
+                        )
+                        from src.integrations.dtek_schedule import get_today_summary
+                        from src.utils.time import now_kyiv
+                        from datetime import datetime as _dt
+                        now = now_kyiv()
+                        # Если график на сегодня — сразу покажем окна
+                        parsed_date = _dt.strptime(parsed["date"], "%Y-%m-%d").date()
+                        if parsed_date == now.date():
+                            summary = await get_today_summary(memory, now, parsed["line"])
+                            windows = summary.get("windows") or []
+                            if windows:
+                                windows_txt = "\n".join(
+                                    f"  • {w['start']} → {w['end']}" for w in windows
+                                )
+                                await msg.reply_text(
+                                    f"📊 График ДТЭК сохранён ({parsed['date']}, Лінія {parsed['line']}).\n"
+                                    f"Сегодня без света:\n{windows_txt}"
+                                )
+                            else:
+                                await msg.reply_text(
+                                    f"📊 График ДТЭК сохранён ({parsed['date']}, Лінія {parsed['line']}).\n"
+                                    "По графику сегодня отключений нет."
+                                )
+                        else:
+                            await msg.reply_text(
+                                f"📊 График ДТЭК сохранён на {parsed['date']}, Лінія {parsed['line']}."
+                            )
+                        return
                     if is_receipt:
                         prompt = (
                             "Это чек / квитанция. Извлеки: "
