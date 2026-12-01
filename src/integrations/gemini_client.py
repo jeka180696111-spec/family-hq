@@ -22,14 +22,15 @@ log = structlog.get_logger()
 
 _MODEL_CANDIDATES = (
     # Lite first — higher free-tier quotas, fewer 429s under family usage.
-    # NB: 2026-09 выпилили «gemini-flash-lite-latest» и всю «gemini-1.5-*»
-    # линейку. 2026-12 ушли «gemini-2.0-flash-lite» и «gemini-2.0-flash-001».
-    # Живые на free-tier: 2.5-lite, 2.5-flash, 2.0-flash (raw alias), 2.5-pro.
+    # 2026-12: Google выкатил 3.x линейку. 2.x линейка кроме 2.5 выпилена.
+    # Порядок: самые новые lite → flash → старые 2.5 как fallback.
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    # 2.5 — оставляем как запасной эшелон, пока не выпилят.
     "gemini-2.5-flash-lite",
-    # Then full flash variants (lower quota, чаще 429 на free)
     "gemini-2.5-flash",
-    "gemini-2.0-flash",
-    # Pro в самом хвосте — узкая квота
     "gemini-2.5-pro",
 )
 
@@ -363,11 +364,12 @@ class GeminiClient:
             body["systemInstruction"] = {"parts": [{"text": system}]}
 
         # Only models with vision support — lite variants and flash.
-        # NB: Google периодически депрекейтит vision-модели. 2026-09 ушёл
-        # gemini-flash-lite-latest, 2026-12 — gemini-2.0-flash-lite,
-        # gemini-2.0-flash-001 И gemini-2.0-flash (raw). Все 2.0-flash-*
-        # умерли. Живые на free-tier vision = только 2.5-линейка.
+        # 2026-12: 3.x поддерживает vision. 2.5 — fallback.
         vision_models = (
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
             "gemini-2.5-flash-lite",
             "gemini-2.5-flash",
             "gemini-2.5-pro",
@@ -422,9 +424,11 @@ class GeminiClient:
             "generationConfig": {"maxOutputTokens": max_tokens, "temperature": 0.1},
         }
         audio_models = (
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
+            "gemini-3.8-flash",
             "gemini-2.5-flash-lite",
             "gemini-2.5-flash",
-            "gemini-2.0-flash",
         )
         last_err = "no models attempted"
         async with aiohttp.ClientSession() as session:
