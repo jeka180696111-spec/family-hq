@@ -2415,6 +2415,35 @@ class AltronBot:
                             key = f"{target_dt.date().isoformat()}:{kind}:{target_dt.strftime('%H:%M')}:{prewarn_min}"
                             if key in self._dtek_prewarn_sent:
                                 continue
+                            # Проверяем фактический статус света через БД:
+                            # есть ли активное PowerOutage (ended_at is NULL).
+                            # Это предотвращает нелепости вида:
+                            #   - «через 10 мин вырубят» когда свет уже нет
+                            #   - «через 10 мин дадут» когда свет уже вернулся
+                            try:
+                                from sqlalchemy import select
+                                from src.db.models import PowerOutage
+                                async with self._memory._engine.connect() as conn:
+                                    active_outage = (await conn.execute(
+                                        select(PowerOutage).where(
+                                            PowerOutage.ended_at.is_(None)
+                                        ).limit(1)
+                                    )).first()
+                            except Exception:
+                                active_outage = None
+                            currently_off = active_outage is not None
+                            if kind == "off-start" and currently_off:
+                                # Свет уже нет — незачем предупреждать о плановом отключении
+                                self._dtek_prewarn_sent.add(key)
+                                log.info("altron_dtek_prewarn_skip_already_off",
+                                         kind=kind, hm=target_dt.strftime("%H:%M"))
+                                continue
+                            if kind == "off-end" and not currently_off:
+                                # Свет уже есть — незачем предупреждать о плановом включении
+                                self._dtek_prewarn_sent.add(key)
+                                log.info("altron_dtek_prewarn_skip_already_on",
+                                         kind=kind, hm=target_dt.strftime("%H:%M"))
+                                continue
                             self._dtek_prewarn_sent.add(key)
                             # Собираем сообщение
                             hm = target_dt.strftime("%H:%M")
