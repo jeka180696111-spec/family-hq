@@ -364,13 +364,13 @@ class GeminiClient:
 
         # Only models with vision support — lite variants and flash.
         # NB: Google периодически депрекейтит vision-модели. 2026-09 ушёл
-        # gemini-flash-lite-latest, 2026-12 — gemini-2.0-flash-lite и
-        # gemini-2.0-flash-001. Оставляем только живые 2.5-* + raw 2.0-flash
-        # (без -001 суффикса, пока он жив как alias).
+        # gemini-flash-lite-latest, 2026-12 — gemini-2.0-flash-lite,
+        # gemini-2.0-flash-001 И gemini-2.0-flash (raw). Все 2.0-flash-*
+        # умерли. Живые на free-tier vision = только 2.5-линейка.
         vision_models = (
             "gemini-2.5-flash-lite",
             "gemini-2.5-flash",
-            "gemini-2.0-flash",
+            "gemini-2.5-pro",
         )
 
         last_err = "no models attempted"

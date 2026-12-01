@@ -341,19 +341,54 @@ class _ResilientLLM:
             raise primary_err or fallback_err
 
     # Пробросим оставшиеся методы (vision, transcribe, etc) прямо в primary
-    # Vision/transcribe всегда через Gemini, даже если primary=Claude.
-    # Claude Haiku/Sonnet поддерживает vision, но в наших tool-путях
-    # mы используем gemini_client.vision_complete(image_path, ...) —
-    # Claude под эту сигнатуру не подходит. Самый надёжный путь —
-    # вернуть всегда Gemini-клиент под vision-методы.
-    _GEMINI_ONLY_METHODS = ("vision_complete", "transcribe_audio")
+    # Vision/transcribe всегда через Gemini — там свой free-tier.
+    # НО если Gemini упал (деприкейт моделей, 429 квоты) — fallback на
+    # Claude, у которого vision тоже есть. Для этого vision_complete
+    # НЕ отдаём напрямую через __getattr__, а делаем обёртку.
+    _GEMINI_ONLY_METHODS = ("transcribe_audio",)
 
     def __getattr__(self, item):
+        if item == "vision_complete":
+            return self._vision_complete
         if item in self._GEMINI_ONLY_METHODS:
-            # Если primary=Claude, Gemini это _fallback; иначе это _primary.
             target = self._fallback if self._primary_is_claude else self._primary
             return getattr(target, item)
         return getattr(self._primary, item)
+
+    async def _vision_complete(self, image_path: str, prompt: str,
+                               system: str = "", max_tokens: int = 1024) -> str:
+        """Vision с автофолбэком Gemini → Claude.
+
+        Gemini-vision часто отдаёт 404 (депрекейты моделей раз в месяц) или
+        429 (квоты free-tier). У Claude Haiku 4.5 vision работает стабильно
+        и у юзера есть баланс (мы ведь уже на Claude primary для чата).
+        """
+        # Gemini-клиент
+        gemini = self._fallback if self._primary_is_claude else self._primary
+        last_err: Exception | None = None
+        if gemini is not None and hasattr(gemini, "vision_complete"):
+            try:
+                return await gemini.vision_complete(
+                    image_path=image_path, prompt=prompt,
+                    system=system, max_tokens=max_tokens,
+                )
+            except Exception as e:
+                last_err = e
+                log.warning("vision_gemini_failed_fallback_claude", err=str(e)[:200])
+        # Claude-клиент
+        claude = self._primary if self._primary_is_claude else self._fallback
+        if claude is not None and hasattr(claude, "vision_complete"):
+            try:
+                return await claude.vision_complete(
+                    image_path=image_path, prompt=prompt,
+                    system=system, max_tokens=max_tokens,
+                )
+            except Exception as e:
+                log.exception("vision_claude_failed")
+                raise
+        if last_err:
+            raise last_err
+        raise RuntimeError("No vision-capable client available")
 
 
 class AltronAgent:

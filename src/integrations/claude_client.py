@@ -211,6 +211,62 @@ class ClaudeClient:
         except Exception:
             log.exception("usage_log_failed")
 
+    async def vision_complete(
+        self,
+        image_path: str,
+        prompt: str,
+        system: str = "",
+        max_tokens: int = 1024,
+        model: str | None = None,
+    ) -> str:
+        """Описать/распарсить картинку через Claude (Messages API image block).
+
+        Нужно как fallback когда Gemini-vision упал (их free-tier free
+        квоты 2.5-* исчерпаны, а 2.0-* Google задепрекейтил декабрём 2026).
+
+        Используем cheap-модель (Haiku 4.5 по умолчанию) — у неё тоже
+        есть vision и она сильно дешевле."""
+        import base64
+        import mimetypes
+        import os as _os
+        from src.config import get_settings
+
+        if not _os.path.exists(image_path):
+            raise RuntimeError(f"vision: file missing {image_path}")
+        with open(image_path, "rb") as f:
+            raw = f.read()
+        mime = mimetypes.guess_type(image_path)[0] or "image/jpeg"
+        b64 = base64.b64encode(raw).decode("ascii")
+
+        mdl = model or getattr(get_settings(), "model_cheap", "") or "claude-haiku-4-5-20251001"
+        # Claude Messages API — image как content block.
+        content = [
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": mime,
+                    "data": b64,
+                },
+            },
+            {"type": "text", "text": prompt},
+        ]
+        messages = [{"role": "user", "content": content}]
+        try:
+            message = await self._complete_with_failover(
+                model=mdl,
+                system=system or "Ты аккуратный ассистент. Отвечай строго по запросу.",
+                messages=messages,
+                max_tokens=max_tokens,
+                tools=None,
+            )
+        except AIOfflineError as e:
+            _record_call("claude", ok=False)
+            raise RuntimeError(f"Claude vision failed: {str(e)[:200]}")
+        _record_call("claude", ok=True, model=mdl)
+        first_block = message.content[0]
+        return first_block.text if hasattr(first_block, "text") else str(first_block)
+
     async def complete(
         self,
         model: str,
