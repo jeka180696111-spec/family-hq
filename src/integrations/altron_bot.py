@@ -824,6 +824,7 @@ class AltronBot:
             self._grid_watch_task = asyncio.create_task(self._watch_grid())
             self._brief_task = asyncio.create_task(self._run_daily_briefs())
             self._dtek_poke_task = asyncio.create_task(self._run_dtek_morning_poke())
+            self._dtek_prewarn_task = asyncio.create_task(self._run_dtek_prewarn())
             self._selfcheck_task = asyncio.create_task(self._run_self_check())
             self._reminders_task = asyncio.create_task(self._run_recurring_reminders())
             self._stock_task = asyncio.create_task(self._run_stock_watcher())
@@ -2349,6 +2350,116 @@ class AltronBot:
             return (False, str(e)[:150])
 
     # ─── Daily briefs (утро / вечер) ─────────────────────────────
+
+    async def _run_dtek_prewarn(self) -> None:
+        """Проактивные предупреждения об отключениях/возврате света.
+
+        Каждую минуту смотрит график на сегодня + завтра, считает минуты
+        до ближайших переходов on→off и off→on. Если попадаем в окно
+        -60 мин, -10 мин — пушим в чат. Dedupe по дню+переходу+интервалу.
+        """
+        from datetime import timedelta
+        from src.utils.time import now_kyiv
+        from src.integrations.dtek_schedule import get_schedule_for_date
+
+        # Dedupe: ключи вида "2026-12-01:off-start:08:30:60" уже отправленные
+        self._dtek_prewarn_sent: set[str] = set()
+        PREWARN_SLOTS = (60, 10)  # за сколько минут предупредить
+
+        def _transitions_for(date_day, schedule: dict[int, str]) -> list[tuple[str, datetime]]:
+            """Собрать все переходы on↔off на день с реальными datetime'ами."""
+            out: list[tuple[str, datetime]] = []
+            prev = "on"
+            base = datetime.combine(date_day, datetime.min.time()).replace(tzinfo=now_kyiv().tzinfo)
+            for h in range(24):
+                st = schedule.get(h, "on")
+                slot = base + timedelta(hours=h)
+                if st == "off":
+                    if prev == "on":
+                        out.append(("off-start", slot))
+                    prev = "off"
+                elif st == "off_second_half":
+                    # вторая половина часа — выключат в :30
+                    if prev == "on":
+                        out.append(("off-start", slot + timedelta(minutes=30)))
+                    prev = "off"
+                elif st == "on_second_half":
+                    # вторая половина часа — включат в :30
+                    if prev == "off":
+                        out.append(("off-end", slot + timedelta(minutes=30)))
+                    prev = "on"
+                else:  # on
+                    if prev == "off":
+                        out.append(("off-end", slot))
+                    prev = "on"
+            return out
+
+        while True:
+            try:
+                now = now_kyiv()
+                from src.config import get_settings
+                line = int(getattr(get_settings(), "dtek_line", 2) or 2)
+                # Собираем переходы на сегодня + завтра (окно 24ч вперёд)
+                transitions: list[tuple[str, datetime]] = []
+                for days_offset in (0, 1):
+                    day = (now + timedelta(days=days_offset)).date()
+                    sched = await get_schedule_for_date(self._memory, day.isoformat(), line)
+                    if sched:
+                        transitions.extend(_transitions_for(day, sched))
+                for kind, target_dt in transitions:
+                    for prewarn_min in PREWARN_SLOTS:
+                        fire_at = target_dt - timedelta(minutes=prewarn_min)
+                        delta = (fire_at - now).total_seconds()
+                        # Окно +-30 сек от момента fire_at
+                        if -30 <= delta <= 30:
+                            key = f"{target_dt.date().isoformat()}:{kind}:{target_dt.strftime('%H:%M')}:{prewarn_min}"
+                            if key in self._dtek_prewarn_sent:
+                                continue
+                            self._dtek_prewarn_sent.add(key)
+                            # Собираем сообщение
+                            hm = target_dt.strftime("%H:%M")
+                            if kind == "off-start":
+                                if prewarn_min == 60:
+                                    text = (
+                                        f"⚠️ <b>Через час — отключение света.</b>\n"
+                                        f"В <b>{hm}</b> ДТЭК по графику вырубит свет "
+                                        f"(Лінія {line}). Успей: зарядить девайсы, стиральная, "
+                                        f"посудомойка, бойлер."
+                                    )
+                                else:  # 10
+                                    text = (
+                                        f"🔔 <b>Через 10 минут — вырубят свет.</b>\n"
+                                        f"В <b>{hm}</b> ДТЭК выключит (Лінія {line}). "
+                                        f"Пора завершать: кондер / плита / что-то важное."
+                                    )
+                            else:  # off-end (возврат)
+                                if prewarn_min == 60:
+                                    continue  # за час до включения не нужно
+                                text = (
+                                    f"💡 <b>Через 10 минут — дадут свет.</b>\n"
+                                    f"В <b>{hm}</b> по графику ДТЭК (Лінія {line}) включит сеть. "
+                                    f"Если на батарее — скоро зарядимся обратно."
+                                )
+                            try:
+                                await self._send(text, silent=False)
+                            except Exception:
+                                log.exception("altron_dtek_prewarn_send_failed")
+                            log.info("altron_dtek_prewarn_fired",
+                                     kind=kind, hm=hm, prewarn_min=prewarn_min)
+                # Чистим dedupe-set от записей старее суток
+                if len(self._dtek_prewarn_sent) > 200:
+                    cutoff_date = (now - timedelta(days=2)).date().isoformat()
+                    self._dtek_prewarn_sent = {
+                        k for k in self._dtek_prewarn_sent if k > cutoff_date
+                    }
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("altron_dtek_prewarn_loop_err")
+            try:
+                await asyncio.sleep(60)  # проверяем раз в минуту
+            except asyncio.CancelledError:
+                raise
 
     async def _run_dtek_morning_poke(self) -> None:
         """Каждое утро 07:00 Kyiv — если график на сегодня не сохранён
