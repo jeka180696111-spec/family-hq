@@ -655,11 +655,61 @@ async def _section_home_status(memory: Any) -> str:
                     if solar:
                         parts.append(f"☀️ {int(solar)}Вт солнце")
                     parts.append("сеть есть" if grid_active else "нет сети")
+                    # Если сети нет и мы знаем ETA возврата — считаем budget
+                    if not grid_active and soc is not None:
+                        try:
+                            from src.integrations.dtek_schedule import (
+                                get_next_on_time, calc_power_budget,
+                            )
+                            from src.utils.time import now_kyiv
+                            from datetime import timedelta as _td
+                            line = int(getattr(settings, "dtek_line", 2) or 2)
+                            _now = now_kyiv()
+                            back_hm = await get_next_on_time(memory, _now, line)
+                            if back_hm:
+                                hh, mm = back_hm.split(":")
+                                target = _now.replace(hour=int(hh), minute=int(mm),
+                                                      second=0, microsecond=0)
+                                if target <= _now:
+                                    target += _td(days=1)
+                                mins = max(1, int((target - _now).total_seconds() / 60))
+                                budget = calc_power_budget(
+                                    battery_pct=soc,
+                                    minutes_until_grid=mins,
+                                    battery_capacity_wh=int(getattr(settings, "battery_capacity_wh", 5000) or 5000),
+                                    safe_pct_floor=int(getattr(settings, "battery_safe_floor_pct", 20) or 20),
+                                )
+                                if budget:
+                                    parts.append(
+                                        f"до {back_hm} макс ~{budget['max_watts']}Вт"
+                                    )
+                        except Exception:
+                            log.exception("brief_home_budget_failed")
                     lines.append(f"⚡ Инвертор: {', '.join(parts)}")
                 else:
                     lines.append("⚡ Инвертор: оффлайн")
         except Exception:
             log.exception("brief_home_lux_failed")
+
+        # ДТЭК — график отключений на сегодня
+        try:
+            from src.integrations.dtek_schedule import get_today_summary
+            from src.utils.time import now_kyiv
+            line = int(getattr(settings, "dtek_line", 2) or 2)
+            dtek = await get_today_summary(memory, now_kyiv(), line)
+            if dtek.get("has_schedule"):
+                windows = dtek.get("windows") or []
+                if windows:
+                    windows_txt = ", ".join(
+                        f"{w['start']}→{w['end']}" for w in windows[:4]
+                    )
+                    lines.append(f"⚡ Свет ДТЭК: отключения {windows_txt} (Лінія {line})")
+                else:
+                    lines.append(f"⚡ Свет ДТЭК: по графику без отключений (Лінія {line})")
+            else:
+                lines.append("⚡ Свет ДТЭК: графика нет — пришли скрин Альтрону")
+        except Exception:
+            log.exception("brief_home_dtek_failed")
 
         # Vacuum (SmartThings)
         try:

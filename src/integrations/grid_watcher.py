@@ -312,34 +312,100 @@ class GridWatcher:
                 log.info("grid_watcher_battery_alert", threshold=threshold, pct=pct)
 
     async def _dtek_context(self, kind: str) -> str:
-        """Вернуть строку-постскриптум к уведомлению о свете на основе
-        расписания ДТЭК. kind: 'off' (свет выключили) / 'on' (вернули).
-        Пусто если данных нет."""
+        """Вернуть строку-постскриптум к уведомлению о свете.
+        kind: 'off' (свет выключили) / 'on' (вернули)."""
         try:
             from src.config import get_settings
             from src.integrations.dtek_schedule import (
                 get_current_slot_status, get_next_on_time, get_next_off_window,
+                format_eta_until, find_outage_reason_from_news,
+                calc_power_budget,
             )
             from src.utils.time import now_kyiv
-            line = int(getattr(get_settings(), "dtek_line", 2) or 2)
+            settings_ = get_settings()
+            line = int(getattr(settings_, "dtek_line", 2) or 2)
             now = now_kyiv()
             if kind == "off":
                 cur = await get_current_slot_status(self._memory, now, line)
-                if not cur.get("has_schedule"):
-                    return "\n\n📊 Графика ДТЭК на сегодня нет — пришли скрин «графік ДТЕК» в чат."
-                if cur.get("planned_off"):
-                    back = await get_next_on_time(self._memory, now, line)
-                    if back:
-                        return f"\n\n⏳ По графику — свет вернут в <b>{back}</b>."
-                    return "\n\n⏳ По графику сейчас отключение."
-                return (
-                    "\n\n💥 <b>В графике этого отключения НЕТ</b> — похоже на аварийное. "
-                    "Причину уточню как только появится в канале ДТЭК."
-                )
+                extra_lines: list[str] = []
+                planned_off = cur.get("planned_off")
+                back_hm = None
+                if cur.get("has_schedule"):
+                    back_hm = await get_next_on_time(self._memory, now, line)
+                # 1) ETA
+                if planned_off and back_hm:
+                    eta = format_eta_until(back_hm, now)
+                    extra_lines.append(
+                        f"⏳ По графику — свет вернут в <b>{back_hm}</b> ({eta})."
+                    )
+                elif cur.get("has_schedule") and not planned_off:
+                    # В графике на сейчас света ДОЛЖНО быть, но нет — аварийное
+                    extra_lines.append(
+                        "💥 <b>В графике сейчас должен быть свет</b> — похоже аварийное."
+                    )
+                else:
+                    extra_lines.append(
+                        "📊 Графика ДТЭК на сегодня нет — пришли скрин «графік ДТЕК»."
+                    )
+                # 2) Причина (ищем в новостях, если аварийное)
+                if not planned_off:
+                    try:
+                        reason = await find_outage_reason_from_news(
+                            self._memory, now, lookback_minutes=90,
+                        )
+                        if reason:
+                            extra_lines.append(f"📰 <b>Причина:</b> {reason}")
+                        else:
+                            extra_lines.append(
+                                "📰 Причина пока не объявлена — проверю новости повторно позже."
+                            )
+                    except Exception:
+                        log.exception("dtek_reason_lookup_failed")
+                # 3) Power budget
+                try:
+                    inverter_state = None
+                    from src.integrations.luxcloud import LuxCloudClient
+                    lux = LuxCloudClient.from_settings(settings_)
+                    if lux:
+                        inverter_state = await lux.runtime()
+                    minutes_until_back = None
+                    if back_hm:
+                        try:
+                            hh, mm = back_hm.split(":")
+                            target = now.replace(hour=int(hh), minute=int(mm),
+                                                 second=0, microsecond=0)
+                            if target <= now:
+                                from datetime import timedelta as _td
+                                target += _td(days=1)
+                            minutes_until_back = max(1,
+                                int((target - now).total_seconds() / 60))
+                        except Exception:
+                            minutes_until_back = None
+                    if inverter_state and minutes_until_back:
+                        soc = inverter_state.get("battery_pct") or inverter_state.get("soc")
+                        budget = calc_power_budget(
+                            battery_pct=soc,
+                            minutes_until_grid=minutes_until_back,
+                            battery_capacity_wh=int(getattr(settings_, "battery_capacity_wh", 5000) or 5000),
+                            safe_pct_floor=int(getattr(settings_, "battery_safe_floor_pct", 20) or 20),
+                        )
+                        if budget:
+                            extra_lines.append(
+                                f"🔋 <b>Запас на батарее:</b> SOC {budget['battery_pct']}%, "
+                                f"до возврата — ~<b>{budget['max_watts']} Вт</b> макс. нагрузка "
+                                f"(≈{budget['usable_wh']} Вт·ч до {int(getattr(settings_, 'battery_safe_floor_pct', 20) or 20)}% floor)."
+                            )
+                except Exception:
+                    log.exception("dtek_power_budget_failed")
+                return "\n\n" + "\n".join(extra_lines)
             if kind == "on":
                 window = await get_next_off_window(self._memory, now, line)
                 if window:
-                    return f"\n\n📊 Следующее отключение по графику: <b>{window['start']} → {window['end']}</b>."
+                    eta = format_eta_until(window["start"], now)
+                    return (
+                        f"\n\n📊 Следующее отключение: "
+                        f"<b>{window['start']} → {window['end']}</b> ({eta})."
+                    )
                 return "\n\n📊 До конца суток новых отключений по графику нет."
         except Exception:
             log.exception("grid_watcher_dtek_ctx_failed")

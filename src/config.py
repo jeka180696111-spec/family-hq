@@ -58,6 +58,10 @@ class Settings(BaseSettings):
     # Для парсинга графика с сайта: пользователь шлёт скрин → vision → БД.
     dtek_line: int = Field(default=2)
     dtek_address: str = Field(default="Незалежності 12/2, Одеса")
+    # Ёмкость банка (Вт·ч) для расчёта power budget при отключении света.
+    # 5000 = типовая конфигурация LuxPower 5кВт + 1 аккумулятор.
+    battery_capacity_wh: int = Field(default=5000)
+    battery_safe_floor_pct: int = Field(default=20)
     model_main: str = Field(default="claude-sonnet-4-5-20250929")
     model_cheap: str = Field(default="claude-haiku-4-5-20251001")
 
