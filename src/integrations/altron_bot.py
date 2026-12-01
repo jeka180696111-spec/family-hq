@@ -542,7 +542,7 @@ class AltronBot:
                             )
                             return
                         await store_schedule(
-                            memory=memory,
+                            memory=self._memory,
                             date_str=parsed["date"],
                             line=parsed["line"],
                             schedule=parsed["schedule"],
@@ -554,7 +554,7 @@ class AltronBot:
                         # Если график на сегодня — сразу покажем окна
                         parsed_date = _dt.strptime(parsed["date"], "%Y-%m-%d").date()
                         if parsed_date == now.date():
-                            summary = await get_today_summary(memory, now, parsed["line"])
+                            summary = await get_today_summary(self._memory, now, parsed["line"])
                             windows = summary.get("windows") or []
                             if windows:
                                 windows_txt = "\n".join(
