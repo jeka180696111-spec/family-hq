@@ -341,7 +341,18 @@ class _ResilientLLM:
             raise primary_err or fallback_err
 
     # Пробросим оставшиеся методы (vision, transcribe, etc) прямо в primary
+    # Vision/transcribe всегда через Gemini, даже если primary=Claude.
+    # Claude Haiku/Sonnet поддерживает vision, но в наших tool-путях
+    # mы используем gemini_client.vision_complete(image_path, ...) —
+    # Claude под эту сигнатуру не подходит. Самый надёжный путь —
+    # вернуть всегда Gemini-клиент под vision-методы.
+    _GEMINI_ONLY_METHODS = ("vision_complete", "transcribe_audio")
+
     def __getattr__(self, item):
+        if item in self._GEMINI_ONLY_METHODS:
+            # Если primary=Claude, Gemini это _fallback; иначе это _primary.
+            target = self._fallback if self._primary_is_claude else self._primary
+            return getattr(target, item)
         return getattr(self._primary, item)
 
 
