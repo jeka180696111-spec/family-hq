@@ -22,11 +22,10 @@ log = structlog.get_logger()
 
 _MODEL_CANDIDATES = (
     # Lite first — higher free-tier quotas, fewer 429s under family usage.
-    # NB: 2026-09 Google перестал резолвить «gemini-flash-lite-latest» и
-    # все «gemini-1.5-*» (deprecated → 404). Оставляем только актуальное.
+    # NB: 2026-09 выпилили «gemini-flash-lite-latest» и всю «gemini-1.5-*»
+    # линейку. 2026-12 ушёл «gemini-2.0-flash-lite». Живые = только 2.5-lite
+    # и 2.0-flash.
     "gemini-2.5-flash-lite",
-    "gemini-2.0-flash-lite",
-    "gemini-2.0-flash-lite-001",
     # Then full flash variants (lower quota, чаще 429 на free)
     "gemini-2.5-flash",
     "gemini-2.0-flash",
@@ -46,6 +45,9 @@ _DEPRECATED_MODEL_MAP = {
     "gemini-1.5-pro": "gemini-2.5-pro",
     "gemini-1.5-pro-latest": "gemini-2.5-pro",
     "gemini-1.5-pro-002": "gemini-2.5-pro",
+    # 2026-12 Google деприкейтил 2.0-flash-lite — мапим на 2.5-flash-lite.
+    "gemini-2.0-flash-lite": "gemini-2.5-flash-lite",
+    "gemini-2.0-flash-lite-001": "gemini-2.5-flash-lite",
 }
 
 
@@ -361,11 +363,14 @@ class GeminiClient:
             body["systemInstruction"] = {"parts": [{"text": system}]}
 
         # Only models with vision support — lite variants and flash.
+        # NB: Google периодически депрекейтит vision-модели. 2026-12
+        # отвалились gemini-2.0-flash-lite ("no longer available").
+        # Самые актуальные lite/flash с vision — ниже.
         vision_models = (
             "gemini-2.5-flash-lite",
             "gemini-2.5-flash",
             "gemini-2.0-flash",
-            "gemini-2.0-flash-lite",
+            "gemini-2.0-flash-001",
         )
 
         last_err = "no models attempted"
