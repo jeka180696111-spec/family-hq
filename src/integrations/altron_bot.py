@@ -506,6 +506,23 @@ class AltronBot:
                             "відключ", "отключ",
                         )
                     )
+                    # Если caption пустой/неинформативный — пробуем автодетект
+                    # «это скрин графика ДТЭК?» через Vision.
+                    if not is_dtek and not is_receipt:
+                        try:
+                            probe = await gemini.vision_complete(
+                                image_path=path,
+                                prompt=(
+                                    "Это скриншот с сайта ДТЭК "
+                                    "«Одеські електромережі» с графиком "
+                                    "отключений света? Ответь одним словом: YES или NO."
+                                ),
+                                max_tokens=10,
+                            )
+                            if "yes" in (probe or "").lower():
+                                is_dtek = True
+                        except Exception:
+                            log.exception("altron_photo_dtek_autodetect_failed")
                     if is_dtek:
                         # Распарсим скрин с графиком и сохраним в БД.
                         from src.config import get_settings
