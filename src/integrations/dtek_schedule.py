@@ -318,3 +318,104 @@ async def get_today_summary(
         windows.append({"start": cur_start.strftime("%H:%M"), "end": "24:00"})
     return {"date": date_str, "line": line, "has_schedule": True,
             "windows": windows}
+
+
+# ─── ETA helper ─────────────────────────────────────────────────────
+
+def format_eta_until(target_hm: str, now_kyiv_dt: datetime) -> str:
+    """'14:30' → 'через 1 ч 24 мин' или 'через 42 мин'.
+    Если target в прошлом сегодня — переносим на завтра."""
+    try:
+        hh, mm = target_hm.split(":")
+        target = now_kyiv_dt.replace(hour=int(hh), minute=int(mm),
+                                     second=0, microsecond=0)
+    except Exception:
+        return ""
+    if target <= now_kyiv_dt:
+        target = target + timedelta(days=1)
+    delta_min = int((target - now_kyiv_dt).total_seconds() / 60)
+    if delta_min < 60:
+        return f"через {delta_min} мин"
+    h, m = divmod(delta_min, 60)
+    if m == 0:
+        return f"через {h} ч"
+    return f"через {h} ч {m} мин"
+
+
+# ─── Reason from news ─────────────────────────────────────────────
+
+_REASON_KEYWORDS = (
+    "дтек", "дтэк", "електромереж", "електроенерг", "електропостач",
+    "світло", "свет", "світла", "струм", "знеструм",
+    "аварій", "обстріл", "обстрел", "пошкодж", "ракетн", "дрон",
+    "відключ", "отключ", "відновл", "восстанов", "ремонт",
+)
+_HOT_KEYWORDS = ("аварій", "обстріл", "обстрел", "пошкодж", "ракет",
+                 "дрон", "удар", "атак", "знеструм", "ремонт")
+
+
+async def find_outage_reason_from_news(
+    memory: Any, now_kyiv_dt: datetime, lookback_minutes: int = 90,
+) -> str | None:
+    """Поискать причину свежего отключения в постах Дозорного за
+    последние lookback_minutes. Возвращаем короткую выжимку или None."""
+    from src.db.models import NewsPost
+    from sqlalchemy import select
+    cutoff = (now_kyiv_dt - timedelta(minutes=lookback_minutes)).isoformat()
+    try:
+        async with memory._engine.connect() as conn:
+            rows = list(await conn.execute(
+                select(NewsPost)
+                .where(NewsPost.date >= cutoff)
+                .order_by(NewsPost.date.desc())
+                .limit(200)
+            ))
+    except Exception:
+        log.exception("dtek_reason_news_fetch_failed")
+        return None
+
+    for r in rows:
+        text = (getattr(r, "text", "") or "").lower()
+        if not any(k in text for k in _REASON_KEYWORDS):
+            continue
+        if any(hot in text for hot in _HOT_KEYWORDS):
+            # Срезаем первые 2 предложения из оригинального текста
+            raw = (getattr(r, "text", "") or "").strip()
+            snippet = raw.split("\n\n", 1)[0]
+            snippet = snippet[:280].rstrip()
+            if len(raw) > len(snippet):
+                snippet += "…"
+            return snippet
+    return None
+
+
+# ─── Power budget ─────────────────────────────────────────────────
+
+def calc_power_budget(
+    battery_pct: float | int | None,
+    minutes_until_grid: int | None,
+    battery_capacity_wh: int = 5000,
+    safe_pct_floor: int = 20,
+) -> dict[str, Any]:
+    """Сколько Вт можно потреблять чтобы батарея дожила до grid-back.
+
+    battery_capacity_wh — ёмкость банка в Вт·ч (по умолчанию 5000 = 5 кВт·ч
+    типовая конфигурация LuxPower + аккумулятор).
+    safe_pct_floor — не сажать ниже этого SOC%.
+
+    Возвращаем {"max_watts": int, "usable_wh": int} или {} если данных нет.
+    """
+    if battery_pct is None or minutes_until_grid is None or minutes_until_grid <= 0:
+        return {}
+    try:
+        usable_pct = max(0.0, float(battery_pct) - float(safe_pct_floor))
+    except Exception:
+        return {}
+    usable_wh = int(battery_capacity_wh * usable_pct / 100.0)
+    hours = minutes_until_grid / 60.0
+    if hours <= 0:
+        return {}
+    max_watts = int(usable_wh / hours)
+    return {"max_watts": max_watts, "usable_wh": usable_wh,
+            "until_min": minutes_until_grid,
+            "battery_pct": int(battery_pct)}

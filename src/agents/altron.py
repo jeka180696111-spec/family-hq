@@ -3145,27 +3145,32 @@ class AltronAgent:
             return {"error": str(e)[:200]}
 
     async def _tool_dtek_status_now(self) -> dict:
-        """Комбо: план (ДТЭК график) + факт (инвертор)."""
+        """Комбо: план (ДТЭК график) + факт (инвертор) + power budget +
+        причина если аварийное."""
         from src.integrations.dtek_schedule import (
-            get_current_slot_status, get_next_on_time,
+            get_current_slot_status, get_next_on_time, format_eta_until,
+            find_outage_reason_from_news, calc_power_budget,
         )
         now = now_kyiv()
         line = self._dtek_line()
         out: dict[str, Any] = {"line": line, "time": now.strftime("%H:%M")}
 
         # План
+        back_hm: str | None = None
         try:
             cur = await get_current_slot_status(self._memory, now, line)
             out["schedule"] = cur
             if cur["planned_off"]:
-                out["schedule"]["returns_at"] = await get_next_on_time(
-                    self._memory, now, line,
-                )
+                back_hm = await get_next_on_time(self._memory, now, line)
+                out["schedule"]["returns_at"] = back_hm
+                if back_hm:
+                    out["schedule"]["returns_in"] = format_eta_until(back_hm, now)
         except Exception:
             log.exception("altron_dtek_schedule_lookup_failed")
             out["schedule"] = {"has_schedule": False}
 
-        # Факт — читаем инвертор (у нас уже есть tool)
+        # Факт — инвертор
+        inv_ok = False
         try:
             inv = await self._tool_inverter()
             out["real"] = {
@@ -3173,6 +3178,7 @@ class AltronAgent:
                 "soc_pct": inv.get("soc_pct"),
                 "load_w": inv.get("load_w"),
             }
+            inv_ok = True
         except Exception:
             out["real"] = {"grid_active": None}
 
@@ -3187,6 +3193,37 @@ class AltronAgent:
             out["diagnosis"] = "💥 Нет света — ВНЕПЛАНОВО (аварийное)"
         else:
             out["diagnosis"] = "⚪ Статус неизвестен"
+
+        # Причина — только если аварийное
+        if grid_active is False and planned_off is False:
+            try:
+                reason = await find_outage_reason_from_news(
+                    self._memory, now, lookback_minutes=90,
+                )
+                out["reason"] = reason or "пока не объявлено"
+            except Exception:
+                out["reason"] = None
+
+        # Power budget — только когда нет света И знаем ETA
+        if grid_active is False and inv_ok and back_hm:
+            try:
+                from datetime import timedelta as _td
+                hh, mm = back_hm.split(":")
+                target = now.replace(hour=int(hh), minute=int(mm),
+                                     second=0, microsecond=0)
+                if target <= now:
+                    target += _td(days=1)
+                minutes_until = max(1, int((target - now).total_seconds() / 60))
+                budget = calc_power_budget(
+                    battery_pct=out["real"].get("soc_pct"),
+                    minutes_until_grid=minutes_until,
+                    battery_capacity_wh=int(getattr(self._settings, "battery_capacity_wh", 5000) or 5000),
+                    safe_pct_floor=int(getattr(self._settings, "battery_safe_floor_pct", 20) or 20),
+                )
+                if budget:
+                    out["power_budget"] = budget
+            except Exception:
+                log.exception("altron_dtek_budget_failed")
         return out
 
     async def _tool_record_baby_event(
