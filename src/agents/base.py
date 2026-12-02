@@ -259,10 +259,25 @@ class BaseAgent(abc.ABC):
             self._log.exception("handle_failed", message=message_text[:50])
             err_type = type(exc).__name__
             err_msg = str(exc)[:1500] or "—"
-            error_text = (
-                f"{self.emoji} Произошла ошибка при обработке.\n"
-                f"<code>{err_type}: {err_msg}</code>"
-            )
+            # Special-case TypeError про _ToolUseBlock — это баг сериализации
+            # content от Anthropic SDK (встречается когда что-то делает
+            # json.dumps() на message.content с tool_use блоками). Чтобы не
+            # пугать юзера технической абракадаброй, превращаем в честное
+            # «Не смог сформулировать ответ — попробуй переформулировать».
+            if "_ToolUseBlock" in err_msg or "not JSON serializable" in err_msg:
+                error_text = (
+                    f"{self.emoji} Не смог сформулировать ответ — "
+                    "LLM вернул незаконченный tool-call. Переформулируй коротко."
+                )
+                self._log.warning(
+                    "tool_use_block_json_err",
+                    err=err_msg[:300], message=message_text[:120],
+                )
+            else:
+                error_text = (
+                    f"{self.emoji} Произошла ошибка при обработке.\n"
+                    f"<code>{err_type}: {err_msg}</code>"
+                )
             try:
                 await self.send(error_text)
             except Exception:
