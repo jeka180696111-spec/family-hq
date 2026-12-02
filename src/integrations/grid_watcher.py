@@ -144,16 +144,48 @@ class GridWatcher:
         )
 
         if self._outage_active:
+            # Расширенный close-сигнал: любой из —
+            # a) идёт заряд >100Вт (классика: батарея принимает)
+            # b) status=normal + намёк на заряд (>30Вт)
+            # c) status=normal без заряда (батарея уже полная, сеть всё равно есть)
+            # d) grid_import_w > 50 (дом явно тянет с сети)
+            # e) grid_voltage_v > 50 (напряжение в сети присутствует)
+            try:
+                grid_import_w = float(data.get("grid_import_w") or 0)
+            except (TypeError, ValueError):
+                grid_import_w = 0.0
+            try:
+                grid_voltage_v = float(
+                    data.get("grid_voltage_v") or raw.get("grid_voltage_v") or 0
+                )
+            except (TypeError, ValueError):
+                grid_voltage_v = 0.0
             grid_back_signal = (
                 battery_charge_w > 100
                 or (status_now == "normal" and battery_charge_w > 30)
+                or status_now == "normal"
+                or grid_import_w > 50
+                or grid_voltage_v > 50
             )
             if grid_back_signal:
                 log.info(
                     "grid_watcher_fallback_close",
                     charge_w=battery_charge_w, status=status_now,
+                    grid_import_w=grid_import_w, grid_voltage_v=grid_voltage_v,
                 )
                 await self._close()
+            else:
+                # Watchdog: если выключение висит давно, а инвертор уже
+                # не репортит ни один из сигналов «нет сети» (no W016/W017,
+                # нет разряда батареи, не off-grid) — скорее всего мы
+                # пропустили сигнал восстановления (события LuxCloud
+                # отстают). Форсим close после 15 минут без явных признаков
+                # нет-света.
+                await self._maybe_watchdog_close(
+                    battery_discharge_w=battery_discharge_w,
+                    has_grid_loss_alarm=has_grid_loss_alarm,
+                    status_now=status_now,
+                )
         else:
             # Open fallback: confirmed grid-loss alarm OR
             # discharge > 50W with no charging (battery is feeding house).
@@ -185,6 +217,47 @@ class GridWatcher:
             if battery_pct is not None:
                 await self._maybe_battery_alert(battery_pct)
             await self._maybe_push_runtime(data)
+
+    async def _maybe_watchdog_close(
+        self,
+        battery_discharge_w: float,
+        has_grid_loss_alarm: bool,
+        status_now: str,
+    ) -> None:
+        """Если outage висит >15 мин, нет явных сигналов «нет сети»
+        (нет W016/W017, батарея не разряжается) — вероятно мы пропустили
+        LuxCloud-event о возврате. Форсим close."""
+        from sqlalchemy import select
+        from src.db.models import PowerOutage
+        from src.utils.time import iso_now, now_kyiv
+        async with self._memory._engine.connect() as conn:
+            row = (await conn.execute(
+                select(PowerOutage).where(PowerOutage.ended_at.is_(None))
+                .order_by(PowerOutage.id.desc()).limit(1)
+            )).first()
+        if not row:
+            return
+        try:
+            started = datetime.fromisoformat(row.started_at)
+            age_min = (now_kyiv() - started).total_seconds() / 60
+        except Exception:
+            return
+        if age_min < 15:
+            return
+        # Нет явных признаков что света реально нет?
+        no_clear_outage_signal = (
+            not has_grid_loss_alarm
+            and battery_discharge_w < 20
+            and status_now not in ("off-grid", "offgrid", "island", "battery")
+        )
+        if no_clear_outage_signal:
+            log.warning(
+                "grid_watcher_watchdog_close",
+                age_min=int(age_min), status=status_now,
+                discharge_w=battery_discharge_w,
+                has_alarm=has_grid_loss_alarm,
+            )
+            await self._close()
 
     async def _maybe_push_runtime(self, data: dict) -> None:
         """During an outage, push «осталось Xч до 20%» on first tick
